@@ -728,6 +728,9 @@ impl File {
     /// Return `Ok(true)` if everything was OK, and `Ok(false)` if the request was reported to be
     /// misaligned.
     ///
+    /// Short reads or writes (e.g. because the file is shorter than the probed range) make the
+    /// result inconclusive, so they return an error.
+    ///
     /// `may_write` is a boolean that controls whether this is allowed to write (the same data read
     /// before) to improve reliability.  Is automatically set to `false` if writing is found to not
     /// be possible.
@@ -749,12 +752,16 @@ impl File {
             )
         });
 
-        if let Err(err) = ret {
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                return Ok(false);
-            } else {
-                return Err(err);
+        match ret {
+            Ok(len) if len as usize == slice.len() => (),
+            Ok(len) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("Short read ({len} of {} bytes)", slice.len()),
+                ))
             }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Ok(false),
+            Err(err) => return Err(err),
         }
 
         if !*may_write {
@@ -771,17 +778,18 @@ impl File {
             )
         });
 
-        if let Err(err) = ret {
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                Ok(false)
-            } else if err.raw_os_error() == Some(libc::EBADF) {
+        match ret {
+            Ok(len) if len as usize == slice.len() => Ok(true),
+            Ok(len) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("Short write ({len} of {} bytes)", slice.len()),
+            )),
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+            Err(err) if err.raw_os_error() == Some(libc::EBADF) => {
                 *may_write = false;
                 Ok(true)
-            } else {
-                Err(err)
             }
-        } else {
-            Ok(true)
+            Err(err) => Err(err),
         }
     }
 
@@ -1168,7 +1176,7 @@ mod ioctl {
 #[cfg(test)]
 mod tests {
     use super::File;
-    use crate::{Storage, StorageCreateOptions, StorageExt};
+    use crate::{Storage, StorageCreateOptions, StorageExt, StorageOpenOptions};
     use std::path::PathBuf;
     #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1263,6 +1271,41 @@ mod tests {
 
         assert_eq!(alignments, (1, 1, expected_fs_align.0, expected_fs_align.1));
         assert_eq!(len, 0);
+    }
+
+    /// Alignment probing must not modify files that are shorter than the probed ranges.
+    ///
+    /// Probing reads data and writes it back.  If the read is short (because of EOF), the write
+    /// must not happen, or it would grow the file, and write data that was never read from there.
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_writable_short_file_is_not_modified_during_construction() -> io::Result<()> {
+        for len in [0usize, 1000] {
+            let path = test_dir().join(format!(
+                "imago-direct-probe-short-{len}-{}.raw",
+                std::process::id()
+            ));
+            let _temp_path = TempPath(path.clone());
+            let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+            fs::write(&path, &content)?;
+
+            let file = File::open(
+                StorageOpenOptions::new()
+                    .filename(&path)
+                    .write(true)
+                    .direct(true),
+            )
+            .await?;
+            drop(file);
+
+            assert_eq!(
+                fs::read(&path)?,
+                content,
+                "file of length {len} was modified"
+            );
+        }
+
+        Ok(())
     }
 
     /// Directory for test files.
@@ -1394,7 +1437,6 @@ mod tests {
     #[cfg(windows)]
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn read_past_external_truncation() -> io::Result<()> {
-        use crate::StorageOpenOptions;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::time::Duration;
