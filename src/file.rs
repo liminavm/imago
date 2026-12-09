@@ -637,10 +637,12 @@ impl File {
         let mut req_align: usize = min_req_align;
         let result = loop {
             assert!(req_align <= max_mem_align);
+            // Both offset and length need to match the alignment, so we can probe at offset 0 and
+            // only vary the length, thus not requiring the file to be longer than a single block
             match Self::probe_access(
                 file,
                 test_buf.as_mut_range(0..req_align).into_slice(),
-                req_align.try_into().unwrap(),
+                0,
                 &mut writable,
             ) {
                 // Filesystems may disregard alignment requirements in holes for reads, so this is
@@ -1347,6 +1349,50 @@ mod tests {
         let mut buf = vec![0u8; 1001];
         file.read(&mut buf[..], data_offset + 3).await?;
         assert_eq!(buf[..], data[3..1004]);
+
+        Ok(())
+    }
+
+    /// Alignment probing must work on files that are only one block long.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that enforces direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_probe_on_short_file() -> io::Result<()> {
+        // First write a 1M file to get the actual alignment, then one that is exactly one block
+        // long
+        let mut align: Option<(usize, usize)> = None; // req/mem_align
+        for one_block in [false, true] {
+            let len = if one_block {
+                let (req_align, mem_align) = align.unwrap();
+                cmp::max(req_align, mem_align)
+            } else {
+                1 << 20
+            };
+
+            let path = test_dir().join(format!(
+                "imago-direct-probe-len-{len}-{}.raw",
+                std::process::id()
+            ));
+            let _temp_path = TempPath(path.clone());
+            fs::write(&path, vec![42u8; len])?;
+
+            let file = File::open(
+                StorageOpenOptions::new()
+                    .filename(&path)
+                    .write(true)
+                    .direct(true),
+            )
+            .await?;
+
+            if let Some((req_align, mem_align)) = align {
+                assert_eq!(file.req_align, req_align);
+                assert_eq!(file.mem_align, mem_align);
+            } else {
+                align = Some((file.req_align, file.mem_align));
+            }
+        }
 
         Ok(())
     }
