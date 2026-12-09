@@ -189,9 +189,10 @@ impl<S: Storage> StorageExt for S {
         debug_assert!(len_align.is_multiple_of(req_align));
 
         let padded_offset = offset & !(req_align_mask as u64);
-        // This will over-align at the end of file (aligning to exactly the end of file would be
-        // sufficient), but it is easier this way.  Small TODO, as this will indeed increase the
-        // file length (which the over-alignment in `unaligned_readv()` does not).
+        // When writing to the last block, this will grow unaligned files to an aligned length,
+        // intentionally so. There is no way to write partial blocks with direct I/O, so getting
+        // around this would mean truncating back down or doing a buffered write, both of which
+        // make no sense. Just align the file length up, which makes sense for this access mode.
         let padded_end = unpadded_end
             .checked_add(req_align_mask as u64)
             .ok_or_else(|| io::Error::other("Write wrap-around"))?
