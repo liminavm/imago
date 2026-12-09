@@ -28,8 +28,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{cmp, fs};
+use tracing::debug;
 #[cfg(unix)]
-use tracing::{debug, warn};
+use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32;
 #[cfg(windows)]
@@ -482,7 +483,13 @@ impl File {
             (1, 1)
         };
 
-        let (req_align, mem_align) = if direct_io {
+        let (req_align, mem_align) = if !direct_io {
+            // Buffered I/O has no request/memory alignment (page cache).
+            (1, 1)
+        } else if let Some((req_align, mem_align)) = Self::get_dio_align(&file) {
+            debug!("Reported direct I/O alignment: request {req_align}, memory {mem_align}");
+            (req_align, mem_align)
+        } else {
             #[cfg(unix)]
             let (min_req_align, min_mem_align) = (
                 Self::get_min_dio_req_align(&file),
@@ -498,9 +505,6 @@ impl File {
                 #[cfg(unix)]
                 writable,
             )
-        } else {
-            // Buffered I/O has no request/memory alignment (page cache).
-            (1, 1)
         };
 
         assert!(req_align.is_power_of_two());
@@ -733,6 +737,59 @@ impl File {
         };
 
         (req_align, mem_align)
+    }
+
+    /// Get the direct I/O alignment as reported by the operating system.
+    ///
+    /// Return `(req_align, mem_align)` if available. This result is definitive, i.e., there is no
+    /// need to probe then.
+    #[cfg(target_os = "linux")]
+    fn get_dio_align(file: &fs::File) -> Option<(usize, usize)> {
+        // Safe: `SYS_statx` does not require us to initialize this structure, and in turn it
+        // promises to fill in `stx_mask`, and all fields indicated therein.
+        let mut stx: statx::StatxBuf = unsafe { std::mem::zeroed() };
+
+        // Use the system call directly instead of `libc::statx()`: The latter is not available
+        // with all C libraries, and glibc only provides it since 2.28.
+        //
+        // Ignore errors, just turn them into “no information available” (i.e. return `None`).
+        //
+        // Safe: FD is valid, path is a valid (empty) C string, passed pointer is valid and its
+        // type matches the call (a `struct statx` as defined by the kernel).
+        while_eintr(|| unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                statx::STATX_DIOALIGN,
+                &mut stx as *mut statx::StatxBuf,
+            )
+        })
+        .ok()?;
+
+        // Check before accessing the fields (older kernels won’t have this information and leave
+        // the flag unset).
+        if stx.stx_mask & statx::STATX_DIOALIGN == 0 {
+            return None;
+        }
+
+        // These fields may be 0 if direct I/O is not supported, so check that
+        let req_align = stx.stx_dio_offset_align as usize;
+        let mem_align = stx.stx_dio_mem_align as usize;
+        if !req_align.is_power_of_two() || !mem_align.is_power_of_two() {
+            return None;
+        }
+
+        Some((req_align, mem_align))
+    }
+
+    /// Get the direct I/O alignment as reported by the operating system.
+    ///
+    /// This is the fallback for non-supporting platforms, so always return `None`.
+    #[cfg(not(target_os = "linux"))]
+    fn get_dio_align(_file: &fs::File) -> Option<(usize, usize)> {
+        None
     }
 
     /// Do an alignment-probing I/O access.
@@ -1147,6 +1204,94 @@ cfg_if! {
     }
 }
 
+/// `struct statx` for the `statx()` system call.
+///
+/// The `libc` crate only provides `libc::statx` for some C libraries (e.g. glibc), so define it
+/// ourselves for all others, following the kernel’s definition (`include/uapi/linux/stat.h`).
+#[cfg(target_os = "linux")]
+mod statx {
+    #[cfg(any(not(target_env = "gnu"), test))]
+    use std::mem::size_of;
+
+    /// Request/result mask bit for `stx_dio_mem_align` and `stx_dio_offset_align`.
+    pub(super) const STATX_DIOALIGN: libc::c_uint = 0x2000;
+
+    #[cfg(target_env = "gnu")]
+    pub(super) use libc::statx as StatxBuf;
+    #[cfg(not(target_env = "gnu"))]
+    pub(super) use KernelStatx as StatxBuf;
+
+    /// `struct statx_timestamp` as defined by the kernel.
+    #[cfg(any(not(target_env = "gnu"), test))]
+    #[repr(C)]
+    #[allow(clippy::missing_docs_in_private_items)] // Fields as defined by the kernel
+    pub(super) struct KernelStatxTimestamp {
+        pub tv_sec: i64,
+        pub tv_nsec: u32,
+        pub __reserved: i32,
+    }
+
+    /// `struct statx` as defined by the kernel (up to `stx_dio_offset_align`, then padded to the
+    /// full size).
+    #[cfg(any(not(target_env = "gnu"), test))]
+    #[repr(C)]
+    #[allow(clippy::missing_docs_in_private_items)] // Fields as defined by the kernel
+    pub(super) struct KernelStatx {
+        pub stx_mask: u32,
+        pub stx_blksize: u32,
+        pub stx_attributes: u64,
+        pub stx_nlink: u32,
+        pub stx_uid: u32,
+        pub stx_gid: u32,
+        pub stx_mode: u16,
+        pub __spare0: [u16; 1],
+        pub stx_ino: u64,
+        pub stx_size: u64,
+        pub stx_blocks: u64,
+        pub stx_attributes_mask: u64,
+        pub stx_atime: KernelStatxTimestamp,
+        pub stx_btime: KernelStatxTimestamp,
+        pub stx_ctime: KernelStatxTimestamp,
+        pub stx_mtime: KernelStatxTimestamp,
+        pub stx_rdev_major: u32,
+        pub stx_rdev_minor: u32,
+        pub stx_dev_major: u32,
+        pub stx_dev_minor: u32,
+        pub stx_mnt_id: u64,
+        pub stx_dio_mem_align: u32,
+        pub stx_dio_offset_align: u32,
+        /// Further fields not used here, and spare space
+        pub __rest: [u64; 12],
+    }
+
+    // Verify that the struct has the correct size.
+    // Cf. kernel commit a528d35e8bfcc521d7cb70aaf03e1bd296c8493f that introduced `statx`:
+    // “buffer points to the destination for the data.  This must be 256 bytes in size.”
+    #[cfg(any(not(target_env = "gnu"), test))]
+    const _: () = assert!(size_of::<KernelStatx>() == 256);
+
+    /// Verify that our `KernelStatx` matches glibc’s layout.
+    #[cfg(all(test, target_env = "gnu"))]
+    #[test]
+    fn layout_matches_libc() {
+        use std::mem::offset_of;
+
+        assert_eq!(
+            offset_of!(KernelStatx, stx_mask),
+            offset_of!(libc::statx, stx_mask)
+        );
+        assert_eq!(
+            offset_of!(KernelStatx, stx_dio_mem_align),
+            offset_of!(libc::statx, stx_dio_mem_align)
+        );
+        assert_eq!(
+            offset_of!(KernelStatx, stx_dio_offset_align),
+            offset_of!(libc::statx, stx_dio_offset_align)
+        );
+        assert_eq!(STATX_DIOALIGN, libc::STATX_DIOALIGN);
+    }
+}
+
 /// This module generates type-safe wrappers for chosen ioctls
 mod ioctl {
     #[cfg(unix)]
@@ -1386,6 +1531,77 @@ mod tests {
                 assert_eq!(file.mem_align, mem_align);
             } else {
                 align = Some((file.req_align, file.mem_align));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Direct I/O alignment reported by the OS must be used.
+    ///
+    /// Checked on (1) a read-only file that starts with a hole, and (2) a file shorter than the
+    /// block size. In both cases, probing alone presumably will not work and instead fall back to
+    /// safe defaults.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that reports direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(target_os = "linux")]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_uses_reported_alignment() -> io::Result<()> {
+        use super::statx::{KernelStatx as StatxBuf, STATX_DIOALIGN};
+        use std::os::fd::AsRawFd;
+
+        let path = test_dir().join(format!(
+            "imago-direct-reported-align-{}.raw",
+            std::process::id()
+        ));
+        let _temp_path = TempPath(path.clone());
+
+        // Cases:
+        // (A) 42 bytes long file, allocated; pread will return EINVAL until 512 has been passed,
+        //     in which case it will return a partial read, which is insufficient to find success,
+        //     and pwrite cannot be executed.
+        // (B) 1M long, unallocated, read-only; pread will presumably return success for a 1-byte
+        //     request, which again is insufficient to find success. Writing could confirm, but the
+        //     file is read-only so we will not write to check.
+        for len in [42, 1 << 20] {
+            fs::File::create(&path)?.set_len(1 << 20)?;
+            if len == 42 {
+                let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+                fs::write(&path, &content)?;
+            }
+
+            let reported = {
+                let file = fs::File::open(&path)?;
+                // (`KernelStatx`'s layout is checked by `statx::layout_matches_libc`)
+                let mut stx: StatxBuf = unsafe { std::mem::zeroed() };
+                let ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_statx,
+                        file.as_raw_fd(),
+                        c"".as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                        STATX_DIOALIGN,
+                        &mut stx as *mut StatxBuf,
+                    )
+                };
+                if ret == 0 && stx.stx_mask & STATX_DIOALIGN != 0 && stx.stx_dio_offset_align != 0 {
+                    Some((
+                        stx.stx_dio_offset_align as usize,
+                        stx.stx_dio_mem_align as usize,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            let mut opts = StorageOpenOptions::new().filename(&path).direct(true);
+            if len == 42 {
+                opts = opts.write(true);
+            }
+            let file = File::open(opts).await?;
+            if let Some(reported) = reported {
+                assert_eq!((file.req_align, file.mem_align), reported);
             }
         }
 
