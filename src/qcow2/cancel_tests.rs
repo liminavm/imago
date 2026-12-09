@@ -9,6 +9,7 @@ use crate::test::mem_storage::{MemStorage, MemStorageState};
 use crate::{DenyImplicitOpenGate, Mapping};
 use futures::FutureExt;
 use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
@@ -283,7 +284,7 @@ async fn test_compressed_read_vs_cow() {
 
     // Concurrently overwrite guest cluster 1, replacing the compressed mapping, which frees the
     // compressed data’s host cluster
-    let mut cow_write = Box::pin(image.write(&[0x55u8; 512][..], guest_offset));
+    let mut cow_write = pin!(image.write(&[0x55u8; 512][..], guest_offset));
     if cow_write.as_mut().poll(&mut cx).is_ready() {
         // The write did not wait for the read, so the freed host cluster can now be reused
         image.write(&[0x66u8; 512][..], 1024).await.unwrap();
@@ -326,7 +327,7 @@ async fn test_compressed_read_vs_mapping_change() {
     // pending on a read while it holds the L2 table’s write lock (the first read it does while
     // holding it is for allocating the new cluster, i.e. loading a refblock)
     state.hold_reads.store(true, Ordering::Relaxed);
-    let mut cow_write = Box::pin(image.write(&[0x55u8; 256][..], guest_offset));
+    let mut cow_write = pin!(image.write(&[0x55u8; 256][..], guest_offset));
     assert!(cow_write.as_mut().poll(&mut cx).is_pending());
     assert!(!state.held_reads.lock().is_empty());
     state.hold_reads.store(false, Ordering::Relaxed);
@@ -378,7 +379,7 @@ async fn test_read_during_write_to_reused_cluster() {
     // meaningful, and keep the data write in flight
     *state.hold_range.lock() = Some(freed_host_offset..(freed_host_offset + 512));
     state.delay_writes.store(true, Ordering::Relaxed);
-    let mut write = Box::pin(image.write(&[0x22u8; 512][..], 512));
+    let mut write = pin!(image.write(&[0x22u8; 512][..], 512));
     assert!(write.as_mut().poll(&mut cx).is_pending());
     assert_eq!(*state.delayed_writes.lock(), [freed_host_offset]);
     state.delay_writes.store(false, Ordering::Relaxed);
@@ -400,7 +401,6 @@ async fn test_read_during_write_to_reused_cluster() {
         panic!("Write did not complete");
     };
     result.unwrap();
-    drop(write);
 
     assert_eq!(host_offset(&image, 512).await, freed_host_offset);
     let freed_host_offset = freed_host_offset as usize;
@@ -446,7 +446,7 @@ async fn test_read_during_write_to_zeroed_cluster() {
     // be meaningful, and keep the data write in flight
     *state.hold_range.lock() = Some(retained_host_offset..(retained_host_offset + 512));
     state.delay_writes.store(true, Ordering::Relaxed);
-    let mut write = Box::pin(image.write(&[0x22u8; 512][..], 0));
+    let mut write = pin!(image.write(&[0x22u8; 512][..], 0));
     assert!(write.as_mut().poll(&mut cx).is_pending());
     assert_eq!(*state.delayed_writes.lock(), [retained_host_offset]);
     state.delay_writes.store(false, Ordering::Relaxed);
@@ -468,7 +468,6 @@ async fn test_read_during_write_to_zeroed_cluster() {
         panic!("Write did not complete");
     };
     result.unwrap();
-    drop(write);
 
     assert_eq!(host_offset(&image, 0).await, retained_host_offset);
     let retained_host_offset = retained_host_offset as usize;
@@ -574,14 +573,14 @@ async fn test_concurrent_writes_to_unallocated_cluster() {
     // fills the second half of the new cluster)
     *state.hold_range.lock() = Some(host..(host + 256));
     state.delay_writes.store(true, Ordering::Relaxed);
-    let mut first = Box::pin(image.write(&[0x22u8; 256][..], 512));
+    let mut first = pin!(image.write(&[0x22u8; 256][..], 512));
     assert!(first.as_mut().poll(&mut cx).is_pending());
     assert_eq!(*state.delayed_writes.lock(), [host]);
     state.delay_writes.store(false, Ordering::Relaxed);
     *state.hold_range.lock() = None;
 
     // Concurrently write the second half; this may or may not wait for the first write
-    let mut second = Box::pin(image.write(&[0x33u8; 256][..], 512 + 256));
+    let mut second = pin!(image.write(&[0x33u8; 256][..], 512 + 256));
     let second_done = match second.as_mut().poll(&mut cx) {
         Poll::Ready(result) => {
             result.unwrap();
@@ -631,7 +630,7 @@ async fn test_parallel_write_with_several_allocations() {
     let mut cx = Context::from_waker(&waker);
 
     // Write guest clusters 4 and 5 in a single request
-    let mut write = Box::pin(image.write(&[0x55u8; 2 * 512][..], 4 * 512));
+    let mut write = pin!(image.write(&[0x55u8; 2 * 512][..], 4 * 512));
     let mut result = None;
     for _ in 0..64 {
         if let Poll::Ready(r) = write.as_mut().poll(&mut cx) {
@@ -640,7 +639,6 @@ async fn test_parallel_write_with_several_allocations() {
         }
     }
     result.expect("Write did not complete").unwrap();
-    drop(write);
 
     // This test is only meaningful if that needed two separate allocations
     assert_eq!(host_offset(&image, 4 * 512).await, first_free);

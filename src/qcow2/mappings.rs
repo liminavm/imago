@@ -584,6 +584,8 @@ mod tests {
     use crate::format::drivers::FormatDriverInstance;
     use crate::test::mem_storage::{MemStorage, MemStorageState};
     use crate::{DenyImplicitOpenGate, Mapping};
+    #[cfg(feature = "async")]
+    use std::pin::pin;
 
     /// Create a 512-byte-cluster image of the given size and refcount width on a [`MemStorage`]
     /// with the given state.
@@ -659,7 +661,7 @@ mod tests {
         // Flush A: Keep it pending on writing the L2 table, after it has copied its entries
         *state.hold_range.lock() = Some(l2_offset..l2_offset + 512);
         state.hold_writes.store(true, Ordering::Relaxed);
-        let mut flush_a = Box::pin(qcow2.flush());
+        let mut flush_a = pin!(qcow2.flush());
         assert!(flush_a.as_mut().poll(&mut cx).is_pending());
         assert_eq!(state.held.lock().len(), 1);
         state.hold_writes.store(false, Ordering::Relaxed);
@@ -668,7 +670,7 @@ mod tests {
         qcow2.ensure_zero_mapping(512, 512).await.unwrap();
 
         // Flush B: Must write the L2 table after flush A
-        let mut flush_b = Box::pin(qcow2.flush());
+        let mut flush_b = pin!(qcow2.flush());
         let flush_b_result = match flush_b.as_mut().poll(&mut cx) {
             Poll::Ready(result) => Some(result),
             Poll::Pending => None,
@@ -728,7 +730,7 @@ mod tests {
         // Flush A: Keep it pending on writing the refblock, after it has copied its data
         *state.hold_range.lock() = Some(rb_offset..rb_offset + 512);
         state.hold_writes.store(true, Ordering::Relaxed);
-        let mut flush_a = Box::pin(qcow2.flush());
+        let mut flush_a = pin!(qcow2.flush());
         assert!(flush_a.as_mut().poll(&mut cx).is_pending());
         assert_eq!(state.held.lock().len(), 1);
         state.hold_writes.store(false, Ordering::Relaxed);
@@ -740,7 +742,7 @@ mod tests {
         assert_eq!(second.rt_index(rb_bits), 0);
 
         // Flush B: Must write the refblock after flush A
-        let mut flush_b = Box::pin(qcow2.flush());
+        let mut flush_b = pin!(qcow2.flush());
         let flush_b_result = match flush_b.as_mut().poll(&mut cx) {
             Poll::Ready(result) => Some(result),
             Poll::Pending => None,
