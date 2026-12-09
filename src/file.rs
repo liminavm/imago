@@ -621,7 +621,9 @@ impl File {
         let safe_req_align = 4096;
         let safe_mem_align = cmp::max(page_size, safe_req_align);
 
-        let mut test_buf = match IoBuffer::new(max_mem_align, max_mem_align) {
+        // Memory alignment probing needs up to `max_mem_align` bytes at an offset of up to
+        // `max_mem_align`, so allocate twice that.
+        let mut test_buf = match IoBuffer::new(2 * max_mem_align, max_mem_align) {
             Ok(buf) => buf,
             Err(err) => {
                 warn!(
@@ -678,10 +680,12 @@ impl File {
         let mut mem_align: usize = min_mem_align;
         let result = loop {
             assert!(mem_align <= max_mem_align);
-            let range = (max_mem_align - mem_align)..max_mem_align;
+            // Request length must be aligned to both
+            let len = cmp::max(req_align, mem_align);
+            let buf_range = mem_align..(mem_align + len);
             match Self::probe_access(
                 file,
-                test_buf.as_mut_range(range).into_slice(),
+                test_buf.as_mut_range(buf_range).into_slice(),
                 0,
                 &mut writable,
             ) {
@@ -693,12 +697,7 @@ impl File {
                             "Maximum memory alignment ({max_mem_align}) exceeded"
                         )));
                     }
-                    // No reason to probe anything between 1 and the page size (or 4096 at least)
-                    if mem_align == min_mem_align {
-                        mem_align = cmp::max(min_mem_align << 1, cmp::min(page_size, 4096));
-                    } else {
-                        mem_align <<= 1;
-                    }
+                    mem_align <<= 1;
                 }
                 Err(err) => break Err(err),
             }
