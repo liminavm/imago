@@ -285,11 +285,16 @@ async fn test_compressed_read_vs_cow() {
     // Concurrently overwrite guest cluster 1, replacing the compressed mapping, which frees the
     // compressed data’s host cluster
     let mut cow_write = pin!(image.write(&[0x55u8; 512][..], guest_offset));
-    if cow_write.as_mut().poll(&mut cx).is_ready() {
+    let cow_write_done = match cow_write.as_mut().poll(&mut cx) {
         // The write did not wait for the read, so the freed host cluster can now be reused
-        image.write(&[0x66u8; 512][..], 1024).await.unwrap();
-        assert_eq!(host_offset(&image, 1024).await, compressed_host_offset);
-    }
+        Poll::Ready(result) => {
+            result.unwrap();
+            image.write(&[0x66u8; 512][..], 1024).await.unwrap();
+            assert_eq!(host_offset(&image, 1024).await, compressed_host_offset);
+            true
+        }
+        Poll::Pending => false,
+    };
 
     // Let the read of the compressed data complete
     state.release_reads.store(true, Ordering::Relaxed);
@@ -305,7 +310,9 @@ async fn test_compressed_read_vs_cow() {
         read_buf[0],
     );
 
-    cow_write.await.unwrap();
+    if !cow_write_done {
+        cow_write.await.unwrap();
+    }
     image.read(&mut buf[..], guest_offset).await.unwrap();
     assert!(buf == [0x55u8; 512], "COW write not visible");
 }
