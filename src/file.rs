@@ -619,6 +619,18 @@ impl File {
     ) -> (usize, usize) {
         let page_size = Self::host_page_size();
 
+        // Devices have no holes, so reading alone checks alignment as reliably as writing would,
+        // so checking the read path is sufficient and we can skip the write checks.
+        let is_device = file.metadata().is_ok_and(|m| {
+            let file_type = m.file_type();
+            file_type.is_block_device() || file_type.is_char_device()
+        });
+        if is_device {
+            writable = false;
+        }
+        // Without the possibility of holes, an alignment of 1 can always be trusted on devices
+        let reads_probe_reliably = is_device;
+
         let max_req_align = 65536;
         let max_mem_align = cmp::max(page_size, max_req_align);
 
@@ -652,7 +664,7 @@ impl File {
             ) {
                 // Filesystems may disregard alignment requirements in holes for reads, so this is
                 // unreliable if not confirmed with a write
-                Ok(true) if req_align == 1 && !writable => {
+                Ok(true) if req_align == 1 && !writable && !reads_probe_reliably => {
                     break Err(io::Error::other("Unreliable byte alignment found"));
                 }
                 Ok(true) => break Ok(req_align),
@@ -703,7 +715,7 @@ impl File {
             ) {
                 // Filesystems may disregard alignment requirements in holes for reads, so this is
                 // unreliable if not confirmed with a write
-                Ok(true) if mem_align == 1 && !writable => {
+                Ok(true) if mem_align == 1 && !writable && !reads_probe_reliably => {
                     break Err(io::Error::other("Unreliable byte alignment found"));
                 }
                 Ok(true) => break Ok(mem_align),
