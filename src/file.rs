@@ -643,6 +643,11 @@ impl File {
                 req_align.try_into().unwrap(),
                 &mut writable,
             ) {
+                // Filesystems may disregard alignment requirements in holes for reads, so this is
+                // unreliable if not confirmed with a write
+                Ok(true) if req_align == 1 && !writable => {
+                    break Err(io::Error::other("Unreliable byte alignment found"));
+                }
                 Ok(true) => break Ok(req_align),
                 Ok(false) => {
                     if req_align >= max_req_align {
@@ -689,6 +694,11 @@ impl File {
                 0,
                 &mut writable,
             ) {
+                // Filesystems may disregard alignment requirements in holes for reads, so this is
+                // unreliable if not confirmed with a write
+                Ok(true) if mem_align == 1 && !writable => {
+                    break Err(io::Error::other("Unreliable byte alignment found"));
+                }
                 Ok(true) => break Ok(mem_align),
                 Ok(false) => {
                     // Not aligned
@@ -1303,6 +1313,40 @@ mod tests {
                 "file of length {len} was modified"
             );
         }
+
+        Ok(())
+    }
+
+    /// Read-only alignment probing must not be fooled by holes.
+    ///
+    /// Reads from holes generally do not check alignment (on Linux), so a probe that cannot write
+    /// will find an alignment of 1 there. Reads from data regions will then fail.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that enforces direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_read_only_probe_on_hole() -> io::Result<()> {
+        let path = test_dir().join(format!(
+            "imago-direct-probe-hole-{}.raw",
+            std::process::id()
+        ));
+        let _temp_path = TempPath(path.clone());
+
+        let data_offset = 1 << 20;
+        let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8 + 1).collect();
+        {
+            let file = fs::File::create(&path)?;
+            file.set_len(2 << 20)?;
+            std::os::unix::fs::FileExt::write_all_at(&file, &data, data_offset)?;
+        }
+
+        let file = File::open(StorageOpenOptions::new().filename(&path).direct(true)).await?;
+
+        // Test bounce buffering working to avoid an error on unaligned access
+        let mut buf = vec![0u8; 1001];
+        file.read(&mut buf[..], data_offset + 3).await?;
+        assert_eq!(buf[..], data[3..1004]);
 
         Ok(())
     }
