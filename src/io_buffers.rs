@@ -545,6 +545,12 @@ pub(crate) trait IoVectorTrait: Sized {
     ///
     /// Each buffer must be aligned to `mem_alignment`, and each buffer’s length must be aligned to
     /// both `mem_alignment` and `req_alignment` (the I/O request offset/size alignment).
+    ///
+    /// Aligning every single buffer to `req_alignment` is necessary because:
+    /// 1. `statx(2)` defines it so (`stx_dio_offset_align`: “for file offsets and I/O segment
+    ///    lengths”),
+    /// 2. Some Linux versions check this, others don’t always, but it may still be required for
+    ///    some devices that need to be able to split requests at gaps between buffers.
     fn is_aligned(&self, mem_alignment: usize, req_alignment: usize) -> bool;
 
     /// Return the internal vector of `IoSlice` objects.
@@ -688,6 +694,13 @@ macro_rules! impl_io_vector {
             /// Each buffer must be aligned to `mem_alignment`, and each buffer’s length must be
             /// aligned to both `mem_alignment` and `req_alignment` (the I/O request offset/size
             /// alignment).
+            ///
+            /// Aligning every single buffer to `req_alignment` is necessary because:
+            /// 1. `statx(2)` defines it so (`stx_dio_offset_align`: “for file offsets and I/O
+            ///    segment lengths”),
+            /// 2. Some Linux versions check this, others don’t always, but it may still be
+            ///    required for some devices that need to be able to split requests at gaps between
+            ///    buffers.
             pub fn is_aligned(&self, mem_alignment: usize, req_alignment: usize) -> bool {
                 // Trivial case
                 if mem_alignment == 1 && req_alignment == 1 {
