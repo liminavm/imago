@@ -635,8 +635,12 @@ impl File {
         let max_mem_align = cmp::max(page_size, max_req_align);
 
         // Minimum fallbacks in case something goes wrong.
+        //
+        // Note that the memory alignment does not depend on the host page size, but is just
+        // determined by the device itself, so choosing the page size as a safe default would make
+        // little sense. So just choose the same as the safe request alignment.
         let safe_req_align = 4096;
-        let safe_mem_align = cmp::max(page_size, safe_req_align);
+        let safe_mem_align = safe_req_align;
 
         // Memory alignment probing needs up to `max_mem_align` bytes at an offset of up to
         // `max_mem_align`, so allocate twice that.
