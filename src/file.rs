@@ -28,8 +28,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{cmp, fs};
+use tracing::debug;
 #[cfg(unix)]
-use tracing::{debug, warn};
+use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32;
 #[cfg(windows)]
@@ -89,7 +90,6 @@ impl TryFrom<fs::File> for File {
             file,
             None,
             open_mode.0,
-            #[cfg(unix)]
             open_mode.1,
             #[cfg(target_os = "macos")]
             false,
@@ -460,7 +460,6 @@ impl File {
             file,
             opts.filename,
             opts.direct,
-            #[cfg(unix)]
             opts.writable,
             #[cfg(target_os = "macos")]
             opts.relaxed_sync,
@@ -472,12 +471,25 @@ impl File {
         mut file: fs::File,
         filename: Option<PathBuf>,
         direct_io: bool,
-        #[cfg(unix)] writable: bool,
+        writable: bool,
         #[cfg(target_os = "macos")] relaxed_sync: bool,
     ) -> io::Result<Self> {
         let size = get_file_size(&file).err_context(|| "Failed to determine file size")?;
 
-        let (req_align, mem_align, zero_align, discard_align) = if direct_io {
+        // If the file is not writable, these operations will not be issued anyway
+        let (zero_align, discard_align) = if writable {
+            Self::get_fs_zero_discard_align(&file)
+        } else {
+            (1, 1)
+        };
+
+        let (req_align, mem_align) = if !direct_io {
+            // Buffered I/O has no request/memory alignment (page cache).
+            (1, 1)
+        } else if let Some((req_align, mem_align)) = Self::get_dio_align(&file) {
+            debug!("Reported direct I/O alignment: request {req_align}, memory {mem_align}");
+            (req_align, mem_align)
+        } else {
             #[cfg(unix)]
             let (min_req_align, min_mem_align) = (
                 Self::get_min_dio_req_align(&file),
@@ -493,20 +505,8 @@ impl File {
                 #[cfg(unix)]
                 writable,
             )
-        } else {
-            // Buffered I/O has no request/memory alignment (page cache).
-            // Write-zeroes/discard still need the filesystem block size when
-            // writable; read-only files never issue those operations.
-            #[cfg(unix)]
-            let (zero_align, discard_align) = if writable {
-                Self::get_fs_zero_discard_align(&file)
-            } else {
-                (1, 1)
-            };
-            #[cfg(not(unix))]
-            let (zero_align, discard_align) = (1, 1);
-            (1, 1, zero_align, discard_align)
         };
+
         assert!(req_align.is_power_of_two());
         assert!(mem_align.is_power_of_two());
 
@@ -601,7 +601,13 @@ impl File {
         (zero_align, discard_align)
     }
 
-    /// Probe minimal direct I/O request, memory, zero and discard alignments.
+    /// Filesystem block size used as write-zeroes / discard alignment.
+    #[cfg(not(unix))]
+    fn get_fs_zero_discard_align(_file: &fs::File) -> (usize, usize) {
+        (1, 1) // TODO
+    }
+
+    /// Probe minimal direct I/O request and memory alignments.
     ///
     /// Start at `min_req_align` and `min_mem_align`.
     #[cfg(unix)]
@@ -610,37 +616,63 @@ impl File {
         min_req_align: usize,
         min_mem_align: usize,
         mut writable: bool,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize) {
         let page_size = Self::host_page_size();
-        let (zero_align, discard_align) = Self::get_fs_zero_discard_align(file);
 
-        let max_req_align = 65536;
-        let max_mem_align = cmp::max(page_size, max_req_align);
+        // Devices have no holes, so reading alone checks alignment as reliably as writing would,
+        // so checking the read path is sufficient and we can skip the write checks.
+        let is_device = file.metadata().is_ok_and(|m| {
+            let file_type = m.file_type();
+            file_type.is_block_device() || file_type.is_char_device()
+        });
+        if is_device {
+            writable = false;
+        }
+        // Without the possibility of holes, an alignment of 1 can always be trusted on devices
+        let reads_probe_reliably = is_device;
+
+        // We could either have large `min_*_align` values error out or just accept them; opt for
+        // accepting them, as the caller has asked for these minimum values.
+        let max_req_align = 65536.max(min_req_align);
+        let max_mem_align = page_size.max(max_req_align).max(min_mem_align);
 
         // Minimum fallbacks in case something goes wrong.
+        //
+        // Note that the memory alignment does not depend on the host page size, but is just
+        // determined by the device itself, so choosing the page size as a safe default would make
+        // little sense. So just choose the same as the safe request alignment.
         let safe_req_align = 4096;
-        let safe_mem_align = cmp::max(page_size, safe_req_align);
+        let safe_mem_align = safe_req_align;
 
-        let mut test_buf = match IoBuffer::new(max_mem_align, max_mem_align) {
+        // Memory alignment probing needs up to `max_mem_align` bytes at an offset of up to
+        // `max_mem_align`, so allocate twice that.
+        let mut test_buf = match IoBuffer::new(2 * max_mem_align, max_mem_align) {
             Ok(buf) => buf,
             Err(err) => {
                 warn!(
                     "Failed to allocate memory to probe request alignment ({err}), \
                     falling back to {safe_req_align}/{safe_mem_align}"
                 );
-                return (safe_req_align, safe_mem_align, zero_align, discard_align);
+                return (safe_req_align, safe_mem_align);
             }
         };
 
         let mut req_align: usize = min_req_align;
         let result = loop {
-            assert!(req_align <= max_mem_align);
+            assert!(req_align <= max_req_align);
+            // Both offset and length need to match the alignment, so we can probe at offset 0 and
+            // only vary the length, thus not requiring the file to be longer than a single block
             match Self::probe_access(
                 file,
                 test_buf.as_mut_range(0..req_align).into_slice(),
-                req_align.try_into().unwrap(),
+                0,
                 &mut writable,
             ) {
+                // Filesystems may disregard alignment requirements in holes for reads, so this is
+                // unreliable if not confirmed with a write
+                Ok(true) if req_align == 1 && !writable && !reads_probe_reliably => {
+                    break Err(io::Error::other("Unreliable byte alignment found"));
+                }
                 Ok(true) => break Ok(req_align),
                 Ok(false) => {
                     if req_align >= max_req_align {
@@ -678,13 +710,20 @@ impl File {
         let mut mem_align: usize = min_mem_align;
         let result = loop {
             assert!(mem_align <= max_mem_align);
-            let range = (max_mem_align - mem_align)..max_mem_align;
+            // Request length must be aligned to both
+            let len = cmp::max(req_align, mem_align);
+            let buf_range = mem_align..(mem_align + len);
             match Self::probe_access(
                 file,
-                test_buf.as_mut_range(range).into_slice(),
+                test_buf.as_mut_range(buf_range).into_slice(),
                 0,
                 &mut writable,
             ) {
+                // Filesystems may disregard alignment requirements in holes for reads, so this is
+                // unreliable if not confirmed with a write
+                Ok(true) if mem_align == 1 && !writable && !reads_probe_reliably => {
+                    break Err(io::Error::other("Unreliable byte alignment found"));
+                }
                 Ok(true) => break Ok(mem_align),
                 Ok(false) => {
                     // Not aligned
@@ -693,12 +732,7 @@ impl File {
                             "Maximum memory alignment ({max_mem_align}) exceeded"
                         )));
                     }
-                    // No reason to probe anything between 1 and the page size (or 4096 at least)
-                    if mem_align == min_mem_align {
-                        mem_align = cmp::max(min_mem_align << 1, cmp::min(page_size, 4096));
-                    } else {
-                        mem_align <<= 1;
-                    }
+                    mem_align <<= 1;
                 }
                 Err(err) => break Err(err),
             }
@@ -720,13 +754,69 @@ impl File {
             }
         };
 
-        (req_align, mem_align, zero_align, discard_align)
+        (req_align, mem_align)
+    }
+
+    /// Get the direct I/O alignment as reported by the operating system.
+    ///
+    /// Return `(req_align, mem_align)` if available. This result is definitive, i.e., there is no
+    /// need to probe then.
+    #[cfg(target_os = "linux")]
+    fn get_dio_align(file: &fs::File) -> Option<(usize, usize)> {
+        // Safe: `SYS_statx` does not require us to initialize this structure, and in turn it
+        // promises to fill in `stx_mask`, and all fields indicated therein.
+        let mut stx: statx::StatxBuf = unsafe { std::mem::zeroed() };
+
+        // Use the system call directly instead of `libc::statx()`: The latter is not available
+        // with all C libraries, and glibc only provides it since 2.28.
+        //
+        // Ignore errors, just turn them into “no information available” (i.e. return `None`).
+        //
+        // Safe: FD is valid, path is a valid (empty) C string, passed pointer is valid and its
+        // type matches the call (a `struct statx` as defined by the kernel).
+        while_eintr(|| unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                statx::STATX_DIOALIGN,
+                &mut stx as *mut statx::StatxBuf,
+            )
+        })
+        .ok()?;
+
+        // Check before accessing the fields (older kernels won’t have this information and leave
+        // the flag unset).
+        if stx.stx_mask & statx::STATX_DIOALIGN == 0 {
+            return None;
+        }
+
+        // These fields may be 0 if direct I/O is not supported, so check that
+        let req_align = stx.stx_dio_offset_align as usize;
+        let mem_align = stx.stx_dio_mem_align as usize;
+        if !req_align.is_power_of_two() || !mem_align.is_power_of_two() {
+            return None;
+        }
+
+        Some((req_align, mem_align))
+    }
+
+    /// Get the direct I/O alignment as reported by the operating system.
+    ///
+    /// This is the fallback for non-supporting platforms, so always return `None`.
+    #[cfg(not(target_os = "linux"))]
+    fn get_dio_align(_file: &fs::File) -> Option<(usize, usize)> {
+        None
     }
 
     /// Do an alignment-probing I/O access.
     ///
     /// Return `Ok(true)` if everything was OK, and `Ok(false)` if the request was reported to be
     /// misaligned.
+    ///
+    /// Short reads or writes (e.g. because the file is shorter than the probed range) make the
+    /// result inconclusive, so they return an error.
     ///
     /// `may_write` is a boolean that controls whether this is allowed to write (the same data read
     /// before) to improve reliability.  Is automatically set to `false` if writing is found to not
@@ -749,12 +839,16 @@ impl File {
             )
         });
 
-        if let Err(err) = ret {
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                return Ok(false);
-            } else {
-                return Err(err);
+        match ret {
+            Ok(len) if len as usize == slice.len() => (),
+            Ok(len) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("Short read ({len} of {} bytes)", slice.len()),
+                ))
             }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Ok(false),
+            Err(err) => return Err(err),
         }
 
         if !*may_write {
@@ -771,17 +865,18 @@ impl File {
             )
         });
 
-        if let Err(err) = ret {
-            if err.raw_os_error() == Some(libc::EINVAL) {
-                Ok(false)
-            } else if err.raw_os_error() == Some(libc::EBADF) {
+        match ret {
+            Ok(len) if len as usize == slice.len() => Ok(true),
+            Ok(len) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("Short write ({len} of {} bytes)", slice.len()),
+            )),
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+            Err(err) if err.raw_os_error() == Some(libc::EBADF) => {
                 *may_write = false;
                 Ok(true)
-            } else {
-                Err(err)
             }
-        } else {
-            Ok(true)
+            Err(err) => Err(err),
         }
     }
 
@@ -837,14 +932,9 @@ impl File {
         _file: &mut fs::File,
         min_req_align: usize,
         min_mem_align: usize,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize) {
         // TODO: Need to find out how Windows indicates unaligned I/O
-        (
-            cmp::max(min_req_align, 4096),
-            cmp::max(min_mem_align, 4096),
-            1,
-            1,
-        )
+        (cmp::max(min_req_align, 4096), cmp::max(min_mem_align, 4096))
     }
 
     /// Implementation for anything that opens a file.
@@ -882,7 +972,6 @@ impl File {
             file,
             Some(filename_owned),
             opts.direct,
-            #[cfg(unix)]
             opts.writable,
             #[cfg(target_os = "macos")]
             opts.relaxed_sync,
@@ -1133,6 +1222,94 @@ cfg_if! {
     }
 }
 
+/// `struct statx` for the `statx()` system call.
+///
+/// The `libc` crate only provides `libc::statx` for some C libraries (e.g. glibc), so define it
+/// ourselves for all others, following the kernel’s definition (`include/uapi/linux/stat.h`).
+#[cfg(target_os = "linux")]
+mod statx {
+    #[cfg(any(not(target_env = "gnu"), test))]
+    use std::mem::size_of;
+
+    /// Request/result mask bit for `stx_dio_mem_align` and `stx_dio_offset_align`.
+    pub(super) const STATX_DIOALIGN: libc::c_uint = 0x2000;
+
+    #[cfg(target_env = "gnu")]
+    pub(super) use libc::statx as StatxBuf;
+    #[cfg(not(target_env = "gnu"))]
+    pub(super) use KernelStatx as StatxBuf;
+
+    /// `struct statx_timestamp` as defined by the kernel.
+    #[cfg(any(not(target_env = "gnu"), test))]
+    #[repr(C)]
+    #[allow(clippy::missing_docs_in_private_items)] // Fields as defined by the kernel
+    pub(super) struct KernelStatxTimestamp {
+        pub tv_sec: i64,
+        pub tv_nsec: u32,
+        pub __reserved: i32,
+    }
+
+    /// `struct statx` as defined by the kernel (up to `stx_dio_offset_align`, then padded to the
+    /// full size).
+    #[cfg(any(not(target_env = "gnu"), test))]
+    #[repr(C)]
+    #[allow(clippy::missing_docs_in_private_items)] // Fields as defined by the kernel
+    pub(super) struct KernelStatx {
+        pub stx_mask: u32,
+        pub stx_blksize: u32,
+        pub stx_attributes: u64,
+        pub stx_nlink: u32,
+        pub stx_uid: u32,
+        pub stx_gid: u32,
+        pub stx_mode: u16,
+        pub __spare0: [u16; 1],
+        pub stx_ino: u64,
+        pub stx_size: u64,
+        pub stx_blocks: u64,
+        pub stx_attributes_mask: u64,
+        pub stx_atime: KernelStatxTimestamp,
+        pub stx_btime: KernelStatxTimestamp,
+        pub stx_ctime: KernelStatxTimestamp,
+        pub stx_mtime: KernelStatxTimestamp,
+        pub stx_rdev_major: u32,
+        pub stx_rdev_minor: u32,
+        pub stx_dev_major: u32,
+        pub stx_dev_minor: u32,
+        pub stx_mnt_id: u64,
+        pub stx_dio_mem_align: u32,
+        pub stx_dio_offset_align: u32,
+        /// Further fields not used here, and spare space
+        pub __rest: [u64; 12],
+    }
+
+    // Verify that the struct has the correct size.
+    // Cf. kernel commit a528d35e8bfcc521d7cb70aaf03e1bd296c8493f that introduced `statx`:
+    // “buffer points to the destination for the data.  This must be 256 bytes in size.”
+    #[cfg(any(not(target_env = "gnu"), test))]
+    const _: () = assert!(size_of::<KernelStatx>() == 256);
+
+    /// Verify that our `KernelStatx` matches glibc’s layout.
+    #[cfg(all(test, target_env = "gnu"))]
+    #[test]
+    fn layout_matches_libc() {
+        use std::mem::offset_of;
+
+        assert_eq!(
+            offset_of!(KernelStatx, stx_mask),
+            offset_of!(libc::statx, stx_mask)
+        );
+        assert_eq!(
+            offset_of!(KernelStatx, stx_dio_mem_align),
+            offset_of!(libc::statx, stx_dio_mem_align)
+        );
+        assert_eq!(
+            offset_of!(KernelStatx, stx_dio_offset_align),
+            offset_of!(libc::statx, stx_dio_offset_align)
+        );
+        assert_eq!(STATX_DIOALIGN, libc::STATX_DIOALIGN);
+    }
+}
+
 /// This module generates type-safe wrappers for chosen ioctls
 mod ioctl {
     #[cfg(unix)]
@@ -1168,7 +1345,7 @@ mod ioctl {
 #[cfg(test)]
 mod tests {
     use super::File;
-    use crate::{Storage, StorageCreateOptions, StorageExt};
+    use crate::{Storage, StorageCreateOptions, StorageExt, StorageOpenOptions};
     use std::path::PathBuf;
     #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1263,6 +1440,190 @@ mod tests {
 
         assert_eq!(alignments, (1, 1, expected_fs_align.0, expected_fs_align.1));
         assert_eq!(len, 0);
+    }
+
+    /// Alignment probing must not modify files that are shorter than the probed ranges.
+    ///
+    /// Probing reads data and writes it back.  If the read is short (because of EOF), the write
+    /// must not happen, or it would grow the file, and write data that was never read from there.
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_writable_short_file_is_not_modified_during_construction() -> io::Result<()> {
+        for len in [0usize, 1000] {
+            let path = test_dir().join(format!(
+                "imago-direct-probe-short-{len}-{}.raw",
+                std::process::id()
+            ));
+            let _temp_path = TempPath(path.clone());
+            let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+            fs::write(&path, &content)?;
+
+            let file = File::open(
+                StorageOpenOptions::new()
+                    .filename(&path)
+                    .write(true)
+                    .direct(true),
+            )
+            .await?;
+            drop(file);
+
+            assert_eq!(
+                fs::read(&path)?,
+                content,
+                "file of length {len} was modified"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Read-only alignment probing must not be fooled by holes.
+    ///
+    /// Reads from holes generally do not check alignment (on Linux), so a probe that cannot write
+    /// will find an alignment of 1 there. Reads from data regions will then fail.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that enforces direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_read_only_probe_on_hole() -> io::Result<()> {
+        let path = test_dir().join(format!(
+            "imago-direct-probe-hole-{}.raw",
+            std::process::id()
+        ));
+        let _temp_path = TempPath(path.clone());
+
+        let data_offset = 1 << 20;
+        let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8 + 1).collect();
+        {
+            let file = fs::File::create(&path)?;
+            file.set_len(2 << 20)?;
+            std::os::unix::fs::FileExt::write_all_at(&file, &data, data_offset)?;
+        }
+
+        let file = File::open(StorageOpenOptions::new().filename(&path).direct(true)).await?;
+
+        // Test bounce buffering working to avoid an error on unaligned access
+        let mut buf = vec![0u8; 1001];
+        file.read(&mut buf[..], data_offset + 3).await?;
+        assert_eq!(buf[..], data[3..1004]);
+
+        Ok(())
+    }
+
+    /// Alignment probing must work on files that are only one block long.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that enforces direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(unix)]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_probe_on_short_file() -> io::Result<()> {
+        // First write a 1M file to get the actual alignment, then one that is exactly one block
+        // long
+        let mut align: Option<(usize, usize)> = None; // req/mem_align
+        for one_block in [false, true] {
+            let len = if one_block {
+                let (req_align, mem_align) = align.unwrap();
+                cmp::max(req_align, mem_align)
+            } else {
+                1 << 20
+            };
+
+            let path = test_dir().join(format!(
+                "imago-direct-probe-len-{len}-{}.raw",
+                std::process::id()
+            ));
+            let _temp_path = TempPath(path.clone());
+            fs::write(&path, vec![42u8; len])?;
+
+            let file = File::open(
+                StorageOpenOptions::new()
+                    .filename(&path)
+                    .write(true)
+                    .direct(true),
+            )
+            .await?;
+
+            if let Some((req_align, mem_align)) = align {
+                assert_eq!(file.req_align, req_align);
+                assert_eq!(file.mem_align, mem_align);
+            } else {
+                align = Some((file.req_align, file.mem_align));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Direct I/O alignment reported by the OS must be used.
+    ///
+    /// Checked on (1) a read-only file that starts with a hole, and (2) a file shorter than the
+    /// block size. In both cases, probing alone presumably will not work and instead fall back to
+    /// safe defaults.
+    ///
+    /// Only effective when `TEST_DIR` is on a filesystem that reports direct I/O alignment (e.g.
+    /// ext4 or XFS, not tmpfs).
+    #[cfg(target_os = "linux")]
+    #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
+    async fn direct_uses_reported_alignment() -> io::Result<()> {
+        use super::statx::{KernelStatx as StatxBuf, STATX_DIOALIGN};
+        use std::os::fd::AsRawFd;
+
+        let path = test_dir().join(format!(
+            "imago-direct-reported-align-{}.raw",
+            std::process::id()
+        ));
+        let _temp_path = TempPath(path.clone());
+
+        // Cases:
+        // (A) 42 bytes long file, allocated; pread will return EINVAL until 512 has been passed,
+        //     in which case it will return a partial read, which is insufficient to find success,
+        //     and pwrite cannot be executed.
+        // (B) 1M long, unallocated, read-only; pread will presumably return success for a 1-byte
+        //     request, which again is insufficient to find success. Writing could confirm, but the
+        //     file is read-only so we will not write to check.
+        for len in [42, 1 << 20] {
+            fs::File::create(&path)?.set_len(1 << 20)?;
+            if len == 42 {
+                let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+                fs::write(&path, &content)?;
+            }
+
+            let reported = {
+                let file = fs::File::open(&path)?;
+                // (`KernelStatx`'s layout is checked by `statx::layout_matches_libc`)
+                let mut stx: StatxBuf = unsafe { std::mem::zeroed() };
+                let ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_statx,
+                        file.as_raw_fd(),
+                        c"".as_ptr(),
+                        libc::AT_EMPTY_PATH,
+                        STATX_DIOALIGN,
+                        &mut stx as *mut StatxBuf,
+                    )
+                };
+                if ret == 0 && stx.stx_mask & STATX_DIOALIGN != 0 && stx.stx_dio_offset_align != 0 {
+                    Some((
+                        stx.stx_dio_offset_align as usize,
+                        stx.stx_dio_mem_align as usize,
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            let mut opts = StorageOpenOptions::new().filename(&path).direct(true);
+            if len == 42 {
+                opts = opts.write(true);
+            }
+            let file = File::open(opts).await?;
+            if let Some(reported) = reported {
+                assert_eq!((file.req_align, file.mem_align), reported);
+            }
+        }
+
+        Ok(())
     }
 
     /// Directory for test files.
@@ -1394,7 +1755,6 @@ mod tests {
     #[cfg(windows)]
     #[maybe_async::test(feature = "sync", async(feature = "async", tokio::test))]
     async fn read_past_external_truncation() -> io::Result<()> {
-        use crate::StorageOpenOptions;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::time::Duration;
