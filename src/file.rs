@@ -89,7 +89,6 @@ impl TryFrom<fs::File> for File {
             file,
             None,
             open_mode.0,
-            #[cfg(unix)]
             open_mode.1,
             #[cfg(target_os = "macos")]
             false,
@@ -460,7 +459,6 @@ impl File {
             file,
             opts.filename,
             opts.direct,
-            #[cfg(unix)]
             opts.writable,
             #[cfg(target_os = "macos")]
             opts.relaxed_sync,
@@ -472,12 +470,19 @@ impl File {
         mut file: fs::File,
         filename: Option<PathBuf>,
         direct_io: bool,
-        #[cfg(unix)] writable: bool,
+        writable: bool,
         #[cfg(target_os = "macos")] relaxed_sync: bool,
     ) -> io::Result<Self> {
         let size = get_file_size(&file).err_context(|| "Failed to determine file size")?;
 
-        let (req_align, mem_align, zero_align, discard_align) = if direct_io {
+        // If the file is not writable, these operations will not be issued anyway
+        let (zero_align, discard_align) = if writable {
+            Self::get_fs_zero_discard_align(&file)
+        } else {
+            (1, 1)
+        };
+
+        let (req_align, mem_align) = if direct_io {
             #[cfg(unix)]
             let (min_req_align, min_mem_align) = (
                 Self::get_min_dio_req_align(&file),
@@ -495,18 +500,9 @@ impl File {
             )
         } else {
             // Buffered I/O has no request/memory alignment (page cache).
-            // Write-zeroes/discard still need the filesystem block size when
-            // writable; read-only files never issue those operations.
-            #[cfg(unix)]
-            let (zero_align, discard_align) = if writable {
-                Self::get_fs_zero_discard_align(&file)
-            } else {
-                (1, 1)
-            };
-            #[cfg(not(unix))]
-            let (zero_align, discard_align) = (1, 1);
-            (1, 1, zero_align, discard_align)
+            (1, 1)
         };
+
         assert!(req_align.is_power_of_two());
         assert!(mem_align.is_power_of_two());
 
@@ -601,7 +597,13 @@ impl File {
         (zero_align, discard_align)
     }
 
-    /// Probe minimal direct I/O request, memory, zero and discard alignments.
+    /// Filesystem block size used as write-zeroes / discard alignment.
+    #[cfg(not(unix))]
+    fn get_fs_zero_discard_align(_file: &fs::File) -> (usize, usize) {
+        (1, 1) // TODO
+    }
+
+    /// Probe minimal direct I/O request and memory alignments.
     ///
     /// Start at `min_req_align` and `min_mem_align`.
     #[cfg(unix)]
@@ -610,9 +612,8 @@ impl File {
         min_req_align: usize,
         min_mem_align: usize,
         mut writable: bool,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize) {
         let page_size = Self::host_page_size();
-        let (zero_align, discard_align) = Self::get_fs_zero_discard_align(file);
 
         let max_req_align = 65536;
         let max_mem_align = cmp::max(page_size, max_req_align);
@@ -630,7 +631,7 @@ impl File {
                     "Failed to allocate memory to probe request alignment ({err}), \
                     falling back to {safe_req_align}/{safe_mem_align}"
                 );
-                return (safe_req_align, safe_mem_align, zero_align, discard_align);
+                return (safe_req_align, safe_mem_align);
             }
         };
 
@@ -731,7 +732,7 @@ impl File {
             }
         };
 
-        (req_align, mem_align, zero_align, discard_align)
+        (req_align, mem_align)
     }
 
     /// Do an alignment-probing I/O access.
@@ -856,14 +857,9 @@ impl File {
         _file: &mut fs::File,
         min_req_align: usize,
         min_mem_align: usize,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize) {
         // TODO: Need to find out how Windows indicates unaligned I/O
-        (
-            cmp::max(min_req_align, 4096),
-            cmp::max(min_mem_align, 4096),
-            1,
-            1,
-        )
+        (cmp::max(min_req_align, 4096), cmp::max(min_mem_align, 4096))
     }
 
     /// Implementation for anything that opens a file.
@@ -901,7 +897,6 @@ impl File {
             file,
             Some(filename_owned),
             opts.direct,
-            #[cfg(unix)]
             opts.writable,
             #[cfg(target_os = "macos")]
             opts.relaxed_sync,
