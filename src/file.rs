@@ -631,8 +631,10 @@ impl File {
         // Without the possibility of holes, an alignment of 1 can always be trusted on devices
         let reads_probe_reliably = is_device;
 
-        let max_req_align = 65536;
-        let max_mem_align = cmp::max(page_size, max_req_align);
+        // We could either have large `min_*_align` values error out or just accept them; opt for
+        // accepting them, as the caller has asked for these minimum values.
+        let max_req_align = 65536.max(min_req_align);
+        let max_mem_align = page_size.max(max_req_align).max(min_mem_align);
 
         // Minimum fallbacks in case something goes wrong.
         //
