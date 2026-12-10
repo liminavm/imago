@@ -659,7 +659,7 @@ impl File {
 
         let mut req_align: usize = min_req_align;
         let result = loop {
-            assert!(req_align <= max_mem_align);
+            assert!(req_align <= max_req_align);
             // Both offset and length need to match the alignment, so we can probe at offset 0 and
             // only vary the length, thus not requiring the file to be longer than a single block
             match Self::probe_access(
